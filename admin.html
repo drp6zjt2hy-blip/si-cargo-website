@@ -643,19 +643,34 @@
   const SUPABASE_URL = 'https://cjihmglgwjtbxxxwqxqm.supabase.co';
   const SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImNqaWhtZ2xnd2p0Ynh4eHdxeHFtIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzk4MzA0MjMsImV4cCI6MjA5NTQwNjQyM30.YGVjI-dHluZY3MUfE3a5C-mzpxkVQbLpZAWcnWfJvVI';
 
+  // Keep the signed-in admin token in memory; never fall back to anon for writes.
+  let adminAccessToken = null;
+
   async function supabase(method, table, data = null, filter = null) {
+    const isWrite = method !== 'GET' && method !== 'HEAD';
+    if (isWrite && !adminAccessToken) {
+      throw new Error('Session expired. Sign out and sign in again.');
+    }
     let url = `${SUPABASE_URL}/rest/v1/${table}`;
     if (filter) url += `?${filter}`;
     const options = {
       method,
-      headers: { 'Content-Type':'application/json', 'apikey':SUPABASE_KEY, 'Authorization':`Bearer ${SUPABASE_KEY}`, 'Prefer':'return=representation' }
+      headers: { 'Content-Type':'application/json', 'apikey':SUPABASE_KEY, 'Authorization':`Bearer ${adminAccessToken || SUPABASE_KEY}`, 'Prefer':'return=representation' }
     };
     if (data) options.body = JSON.stringify(data);
     try {
-      const res = await fetch(url, options);
+      const res = await fetch(url, { ...options, cache: 'no-store' });
       const text = await res.text();
+      if (res.status === 401) {
+        adminAccessToken = null;
+        throw new Error('Session expired. Sign out and sign in again.');
+      }
       if (!res.ok) throw new Error(text);
-      return text ? JSON.parse(text) : [];
+      const rows = text ? JSON.parse(text) : [];
+      if (isWrite && (!Array.isArray(rows) || rows.length !== 1)) {
+        throw new Error('Database did not confirm exactly one changed shipment.');
+      }
+      return rows;
     } catch(err) {
       console.error('SUPABASE ERROR:', err);
       throw err;
@@ -688,7 +703,8 @@
         body:JSON.stringify({email,password})
       });
       const data = await res.json();
-      if (data.access_token) {
+      if (res.ok && data.access_token) {
+        adminAccessToken = data.access_token;
         document.getElementById('loginWrap').style.display = 'none';
         document.getElementById('adminWrap').style.display = 'block';
         loadShipments();
@@ -707,6 +723,14 @@
   }
 
   function adminLogout() {
+    const token = adminAccessToken;
+    adminAccessToken = null;
+    if (token) {
+      fetch(SUPABASE_URL + '/auth/v1/logout?scope=local', {
+        method: 'POST',
+        headers: { apikey: SUPABASE_KEY, Authorization: 'Bearer ' + token }
+      }).catch(err => console.warn('Session logout request failed:', err));
+    }
     document.getElementById('loginWrap').style.display = 'flex';
     document.getElementById('adminWrap').style.display = 'none';
     document.getElementById('adminUser').value = '';
@@ -877,12 +901,14 @@ if (tab === 'bulk') { loadShipments().then(() => populateBulkContainerDropdown()
       allShipments = result || [];
       updateStats(allShipments);
       renderContainerView(allShipments);
+      return true;
     } catch(e) {
       document.getElementById('containerTabsWrap').innerHTML = `
         <div class="no-containers">
           <div class="nc-icon">⚠️</div>
           <p>Could not load shipments. Check your connection.</p>
         </div>`;
+      return false;
     }
   }
 
@@ -1082,6 +1108,7 @@ async function applyBulkUpdate() {
   const alert = document.getElementById('bulkAlert');
   const key = document.getElementById('bulk_container').value;
   if (!key) { showAlert(alert, 'error', 'Please select a container first.'); return; }
+  if (!adminAccessToken) { showAlert(alert, 'error', 'Session expired. Sign out and sign in again.'); return; }
 
   const shipments = allShipments.filter(s =>
     s.container_number && s.container_number.trim().toUpperCase() === key
@@ -1103,27 +1130,57 @@ async function applyBulkUpdate() {
   };
 
   let successCount = 0;
-  for (const s of shipments) {
-    try {
-      await supabase('PATCH', 'TRACKING', data, `tracking_number=eq.${s.tracking_number}`);
-      successCount++;
-    } catch(e) {
-      console.error('Failed to update', s.tracking_number, e);
+  let sessionExpired = false;
+  const containerSelect = document.getElementById('bulk_container');
+  containerSelect.disabled = true;
+  try {
+    for (const s of shipments) {
+      if (!adminAccessToken) { sessionExpired = true; break; }
+      try {
+        const rows = await supabase('PATCH', 'TRACKING', data,
+          'tracking_number=eq.' + encodeURIComponent(s.tracking_number));
+        if (rows[0].tracking_number !== s.tracking_number ||
+            Object.keys(data).some(field => field !== 'last_updated' && rows[0][field] !== data[field])) {
+          throw new Error('Returned shipment does not match requested update.');
+        }
+        successCount++;
+      } catch(e) {
+        console.error('Failed to update', s.tracking_number, e);
+        if (!adminAccessToken) { sessionExpired = true; break; }
+      }
     }
+
+    const refreshed = await loadShipments();
+    if (refreshed) {
+      populateBulkContainerDropdown();
+      containerSelect.value = key;
+      loadBulkContainer();
+      if (successCount !== shipments.length) {
+        // Preserve attempted values so failed updates can be retried.
+        document.getElementById('bulk_status').value = data.status;
+        document.getElementById('bulk_location').value = data.location;
+        document.getElementById('bulk_eta_mombasa').value = data.eta_mombasa;
+        document.getElementById('bulk_eta_icd').value = data.eta_icd;
+        document.getElementById('bulk_notes').value = data.notes;
+      }
+    }
+    if (sessionExpired) {
+      showAlert(alert, 'error', successCount + ' of ' + shipments.length + ' updates confirmed. Session expired; sign out and sign in again.');
+    } else if (successCount === shipments.length && refreshed) {
+      showAlert(alert, 'success', '✅ All ' + successCount + ' shipments in container ' + key + ' updated successfully!');
+    } else if (successCount === shipments.length) {
+      showAlert(alert, 'error', 'All updates confirmed, but the list could not refresh. Reload and sign in again.');
+    } else {
+      showAlert(alert, 'error', '⚠️ ' + successCount + ' of ' + shipments.length + ' updates confirmed. Check the records before retrying.');
+    }
+  } catch(e) {
+    console.error('Bulk update error:', e);
+    showAlert(alert, 'error', successCount + ' of ' + shipments.length + ' updates confirmed. Check the records before retrying.');
+  } finally {
+    btn.textContent = 'Update All Shipments in Container →';
+    btn.disabled = false;
+    containerSelect.disabled = false;
   }
-
-  btn.textContent = 'Update All Shipments in Container →';
-  btn.disabled = false;
-
-  if (successCount === shipments.length) {
-    showAlert(alert, 'success', `✅ All ${successCount} shipments in container ${key} updated successfully!`);
-  } else {
-    showAlert(alert, 'error', `⚠️ ${successCount} of ${shipments.length} updated. Some failed — try again.`);
-  }
-
-  await loadShipments();
-  populateBulkContainerDropdown();
-  loadBulkContainer();
 }
 
   document.addEventListener('keydown', function(e) {
