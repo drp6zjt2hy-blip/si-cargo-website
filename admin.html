@@ -645,12 +645,70 @@
 
   // Keep the signed-in admin token in memory; never fall back to anon for writes.
   let adminAccessToken = null;
+  let adminRefreshToken = null;
+  let adminExpiresAt = 0;
+  let refreshInFlight = null;
+  let sessionGeneration = 0;
+
+  function setAdminSession(data) {
+    adminAccessToken = data.access_token;
+    adminRefreshToken = data.refresh_token || adminRefreshToken;
+    adminExpiresAt = Date.now() + (Number(data.expires_in) || 3600) * 1000;
+  }
+
+  function clearAdminSession() {
+    sessionGeneration++;
+    adminAccessToken = null;
+    adminRefreshToken = null;
+    adminExpiresAt = 0;
+    refreshInFlight = null;
+  }
+
+  async function ensureAdminSession() {
+    if (adminAccessToken && Date.now() < adminExpiresAt - 60000) return;
+    if (!adminRefreshToken) {
+      clearAdminSession();
+      throw new Error('Session expired. Sign out and sign in again.');
+    }
+    if (refreshInFlight) return refreshInFlight;
+    const generation = sessionGeneration;
+    const token = adminRefreshToken;
+    const pending = (async () => {
+      const res = await fetch(SUPABASE_URL + '/auth/v1/token?grant_type=refresh_token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', apikey: SUPABASE_KEY },
+        body: JSON.stringify({ refresh_token: token }),
+        cache: 'no-store'
+      });
+      const data = await res.json();
+      if (generation !== sessionGeneration) throw new Error('Session changed. Sign in again.');
+      if (!res.ok || !data.access_token) {
+        if (res.status === 400 || res.status === 401 || res.status === 403) {
+          clearAdminSession();
+          throw new Error('Session expired. Sign out and sign in again.');
+        }
+        throw new Error('Could not renew session. Check your connection and try again.');
+      }
+      setAdminSession(data);
+    })();
+    refreshInFlight = pending;
+    try { await pending; }
+    finally { if (refreshInFlight === pending) refreshInFlight = null; }
+  }
+
+  function shipmentSaveError(err) {
+    if (err.code === '23505') return 'This tracking number already exists. Use Update Shipment or enter a unique tracking number.';
+    if (err.code === '42501' || err.status === 403) return 'Your account is not permitted to save shipments. Contact the administrator.';
+    if (err.status === 401 || /session/i.test(err.message || '')) return err.message;
+    if (err instanceof TypeError || err.name === 'AbortError') return 'Connection interrupted. Check All Shipments for this tracking number before retrying.';
+    if (err.code === 'PGRST204' || err.code === '42703') return 'Shipment form and database fields do not match. Contact the administrator.';
+    if (err.code === '23502' || err.code === '23514' || err.code === '22P02') return 'Some shipment information is invalid. Check the fields and try again.';
+    return 'Save could not be confirmed. Check All Shipments for this tracking number before retrying.';
+  }
 
   async function supabase(method, table, data = null, filter = null) {
     const isWrite = method !== 'GET' && method !== 'HEAD';
-    if (isWrite && !adminAccessToken) {
-      throw new Error('Session expired. Sign out and sign in again.');
-    }
+    if (isWrite || adminAccessToken || adminRefreshToken) await ensureAdminSession();
     let url = `${SUPABASE_URL}/rest/v1/${table}`;
     if (filter) url += `?${filter}`;
     const options = {
@@ -662,10 +720,17 @@
       const res = await fetch(url, { ...options, cache: 'no-store' });
       const text = await res.text();
       if (res.status === 401) {
-        adminAccessToken = null;
+        clearAdminSession();
         throw new Error('Session expired. Sign out and sign in again.');
       }
-      if (!res.ok) throw new Error(text);
+      if (!res.ok) {
+        let details = {};
+        try { details = JSON.parse(text) || {}; } catch (_) {}
+        const err = new Error(details.message || 'Database request failed.');
+        err.code = details.code;
+        err.status = res.status;
+        throw err;
+      }
       const rows = text ? JSON.parse(text) : [];
       if (isWrite && (!Array.isArray(rows) || rows.length !== 1)) {
         throw new Error('Database did not confirm exactly one changed shipment.');
@@ -704,7 +769,8 @@
       });
       const data = await res.json();
       if (res.ok && data.access_token) {
-        adminAccessToken = data.access_token;
+        clearAdminSession();
+        setAdminSession(data);
         document.getElementById('loginWrap').style.display = 'none';
         document.getElementById('adminWrap').style.display = 'block';
         loadShipments();
@@ -724,7 +790,7 @@
 
   function adminLogout() {
     const token = adminAccessToken;
-    adminAccessToken = null;
+    clearAdminSession();
     if (token) {
       fetch(SUPABASE_URL + '/auth/v1/logout?scope=local', {
         method: 'POST',
@@ -783,8 +849,17 @@ if (tab === 'bulk') { loadShipments().then(() => populateBulkContainerDropdown()
     const desc      = document.getElementById('add_desc').value.trim();
     const container = document.getElementById('add_container_number').value.trim();
 
-    if (!tracking || !client || !desc || !container) {
-      showAlert(alert, 'error', '⚠️ Please fill in all required fields including Container Number.');
+    if (btn.disabled) return;
+    const required = [
+      ['add_tracking', tracking, 'Tracking Number'],
+      ['add_client', client, 'Client Name'],
+      ['add_desc', desc, 'Cargo Description'],
+      ['add_container_number', container, 'Container Number']
+    ];
+    const missing = required.filter(field => !field[1]);
+    if (missing.length) {
+      showAlert(alert, 'error', 'Please enter: ' + missing.map(field => field[2]).join(', ') + '.');
+      document.getElementById(missing[0][0]).focus();
       return;
     }
     setButtonLoading(btn, 'Adding...');
@@ -808,22 +883,24 @@ if (tab === 'bulk') { loadShipments().then(() => populateBulkContainerDropdown()
       last_updated     : new Date().toISOString()
     };
     try {
-      const result = await supabase('POST', 'TRACKING', data);
-      if (result && !result.error) {
-        showAlert(alert, 'success', `✅ Shipment ${tracking} added to container ${container}!`);
-        btn.textContent = 'Add Shipment →';
-        btn.disabled = false;
-        ['add_tracking','add_client','add_phone','add_container_number','add_origin','add_desc',
-         'add_dest','add_location','add_notes','add_weight_kg','add_NO_CBM',
-         'add_no_of_packages','add_eta_mombasa','add_eta_icd'].forEach(id => { document.getElementById(id).value = ''; });
-        loadShipments();
-      } else {
-        showAlert(alert, 'error', 'Error adding shipment. Try again.');
-        btn.textContent = 'Add Shipment →';
-        btn.disabled = false;
+      const rows = await supabase('POST', 'TRACKING', data);
+      const saved = rows[0];
+      if (!saved || saved.tracking_number !== tracking || saved.client_name !== client ||
+          saved.container_number !== container) {
+        throw new Error('Database did not confirm the new shipment.');
       }
+      ['add_tracking','add_client','add_phone','add_container_number','add_origin','add_desc',
+       'add_dest','add_location','add_notes','add_weight_kg','add_NO_CBM',
+       'add_no_of_packages','add_eta_mombasa','add_eta_icd'].forEach(id => {
+        document.getElementById(id).value = '';
+      });
+      const refreshed = await loadShipments();
+      showAlert(alert, 'success', '✅ Shipment ' + tracking + ' saved in container ' + container +
+        (refreshed ? '!' : '. Refresh All Shipments to see the new record.'));
     } catch(e) {
-      showAlert(alert, 'error', 'Connection error. Check your internet.');
+      console.error('Add shipment failed:', e);
+      showAlert(alert, 'error', shipmentSaveError(e));
+    } finally {
       btn.textContent = 'Add Shipment →';
       btn.disabled = false;
     }
