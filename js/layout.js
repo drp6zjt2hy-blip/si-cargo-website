@@ -91,7 +91,7 @@ const FOOTER_HTML = `
   </div>
 
   <div class="footer-bottom">
-    <p>© 2026 SI CARGO UGANDA. All rights reserved.</p>
+    <p>© 2026 SI CARGO UGANDA. All rights reserved. <span style="display:block;font-size:10px;font-weight:400;opacity:.85;line-height:1.5;margin-top:4px;text-align:center">© ssegane_karim 2026</span></p>
     
   </div>
 </footer>
